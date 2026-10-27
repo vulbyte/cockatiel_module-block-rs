@@ -409,7 +409,7 @@ async fn register_commands(
         command_flags: vec![],
     };
     let commands = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth,
         module_name: id.module,
         module_instance_uuid7: id.instance,
@@ -461,7 +461,7 @@ fn base_send(id: &EngineIdentity, chat: &ChatMessage, msg: String) -> SendToPlat
 /// Wrap a SendToPlatforms into an engine container.
 fn send_container_for(id: &EngineIdentity, send: SendToPlatforms) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth.clone(),
         module_name: id.module.clone(),
         module_instance_uuid7: id.instance.clone(),
@@ -492,7 +492,7 @@ fn deleting_reply_container(
 /// then routes the decision back to us) plus the appeal id for the operator.
 fn audit_flag_container(id: &EngineIdentity, message_uuid7: &str, appeal_id: &str) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth.clone(),
         module_name: id.module.clone(),
         module_instance_uuid7: id.instance.clone(),
@@ -524,7 +524,7 @@ fn handle_appeal_resolution(appeals: &Appeals, res: &DatabaseQueryResult) -> Res
 /// convention: the engine's user-DB handlers parse `sql` as their arguments).
 fn db_container(id: &EngineIdentity, query_id: &str, payload: &serde_json::Value) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: id.auth.clone(),
         module_name: id.module.clone(),
         module_instance_uuid7: id.instance.clone(),
@@ -826,7 +826,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match container.payload {
                     Some(ModulePayload::AuthVerify(_)) => {
                         let reply = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -879,7 +879,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let MessagePreProcess { message_uuid7: uuid, raw_message, audio, audio_type } = pre;
                         if !uuid.is_empty() {
                             let receipt = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -950,7 +950,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // engine advances instead of stalling until the timeout
                         // sweep — on every path, command or not.
                         let ack = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
@@ -966,7 +966,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(ModulePayload::MessageInProcess(process)) => {
                         if !process.message_uuid7.is_empty() {
                             let receipt = ContainerForEngine {
-                                version: 2,
+                                version: 3,
                                 auth_token: id.auth.clone(),
                                 module_name: id.module.clone(),
                                 module_instance_uuid7: id.instance.clone(),
@@ -977,7 +977,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             send_container(&write_for_task, receipt).await;
                         }
                         let ack = ContainerForEngine {
-                            version: 2,
+                            version: 3,
                             auth_token: id.auth.clone(),
                             module_name: id.module.clone(),
                             module_instance_uuid7: id.instance.clone(),
