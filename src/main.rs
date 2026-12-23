@@ -6,9 +6,7 @@
 //! moderator of sufficient authority.
 //!
 //!   `!block <user> [reason]`   block a user (mod-gated)
-//!   `!ban <user> [reason]`     alias of `!block`
 //!   `!unblock <user>`          unblock a user (mod-gated)
-//!   `!unban <user>`            alias of `!unblock`
 //!   `!appeal <text>`           file an appeal (banned users only; logged, trigger message deleted)
 //!   `!appeals`                 list pending appeals (mod-gated)
 //!   `!appeal approve <id>`     approve an appeal → emit an unblock (mod-gated)
@@ -16,7 +14,7 @@
 //!
 //! The block/unblock are performed by emitting a `DatabaseQuery` with the ids
 //! `"userdb_block"` / `"userdb_unblock"` and a JSON payload the engine's user DB
-//! understands (the same shape the reprimand module uses).
+//! understands (the same shape the demerit module uses).
 //!
 //! Appeals are persisted as a JSON array in `<data_dir>/appeals.json`
 //! (`module_specific.data_dir`, default `~/.cockatiel/block/`).
@@ -43,10 +41,6 @@ type WsWriteHalf = futures_util::stream::SplitSink<
 
 const BLOCK_COMMAND: &str = "block";
 const UNBLOCK_COMMAND: &str = "unblock";
-/// Aliases for `!block` / `!unblock`; normalized to their canonical command
-/// before handling so behaviour (gating, reply, query) is identical.
-const BAN_COMMAND: &str = "ban";
-const UNBAN_COMMAND: &str = "unban";
 const APPEAL_COMMAND: &str = "appeal";
 const APPEALS_COMMAND: &str = "appeals";
 /// Prefix of the audit reason stored on an appeal's held timeline row. The
@@ -58,16 +52,13 @@ const BLOCK_APPEAL_REASON_PREFIX: &str = "block appeal ";
 const BLOCK_APPEAL_RESOLVE_QUERY: &str = "block_appeal_resolve";
 /// Every command this module owns. Incoming commands outside this set are
 /// ignored (the engine routes registered commands; anything else is not ours).
-const COMMANDS: [&str; 6] = [
+const COMMANDS: [&str; 4] = [
     BLOCK_COMMAND,
-    BAN_COMMAND,
     UNBLOCK_COMMAND,
-    UNBAN_COMMAND,
     APPEAL_COMMAND,
     APPEALS_COMMAND,
 ];
 
-const DEFAULT_FLAG: &str = "!";
 const DEFAULT_DATA_DIR: &str = "~/.cockatiel/block";
 const DEFAULT_BLOCK_AUTHORITY: &str = "mod";
 const DEFAULT_APPROVE_AUTHORITY: &str = "mod";
@@ -78,7 +69,6 @@ const DEFAULT_RECONNECT_MAX_SECS: u32 = 30;
 
 #[derive(Debug, Clone)]
 struct Settings {
-    command_flag: String,
     data_dir: String,
     /// Minimum role required for `!block` / `!unblock` / `!appeals`.
     block_authority: String,
@@ -101,7 +91,6 @@ fn ensure_defaults() -> Settings {
         .cloned()
         .unwrap_or_default();
     let s = |k: &str, d: &str| ms.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
-    let command_flag = s("command_flag", DEFAULT_FLAG);
     let data_dir = s("data_dir", DEFAULT_DATA_DIR);
     let block_authority = s("block_authority", DEFAULT_BLOCK_AUTHORITY);
     let approve_authority = s("approve_authority", DEFAULT_APPROVE_AUTHORITY);
@@ -122,8 +111,6 @@ fn ensure_defaults() -> Settings {
                 .or_insert_with(|| serde_json::json!({}))
                 .as_object_mut()
             {
-                ms.entry("command_flag".to_string())
-                    .or_insert_with(|| serde_json::json!(command_flag));
                 ms.entry("data_dir".to_string())
                     .or_insert_with(|| serde_json::json!(data_dir));
                 ms.entry("block_authority".to_string())
@@ -139,7 +126,6 @@ fn ensure_defaults() -> Settings {
         }
     }
     Settings {
-        command_flag,
         data_dir,
         block_authority,
         approve_authority,
@@ -163,21 +149,6 @@ fn expand_tilde(path: &str) -> String {
 }
 
 // ── pure helpers (unit-tested) ──────────────────────────────────────────────
-
-/// Extract the positional args from a routed command. The engine already parsed
-/// the command (it attached `chat.command`), so we only strip the
-/// `<flag><command>` prefix and keep everything after verbatim. This module
-/// registers NO flags, so a `-word` inside an argument is text, not a flag.
-fn strip_command(raw: &str, flag: &str, name: &str) -> String {
-    let mut rest = raw.trim().to_string();
-    if let Some(idx) = rest.find(flag) {
-        rest = rest[idx + flag.len()..].trim_start().to_string();
-    }
-    if rest.starts_with(name) {
-        rest = rest[name.len()..].trim_start().to_string();
-    }
-    rest
-}
 
 /// Split a string into its first whitespace-delimited token and the trimmed
 /// remainder (empty string when there is no remainder).
@@ -399,14 +370,14 @@ async fn send_container(write: &Arc<AsyncMutex<WsWriteHalf>>, container: Contain
 async fn register_commands(
     write: &Arc<AsyncMutex<WsWriteHalf>>,
     identity: &Arc<AsyncMutex<EngineIdentity>>,
-    command_flag: &str,
 ) {
     let id = identity.lock().await.clone();
     let cmd = |name: &str, desc: &str| Command {
         command_name: name.to_string(),
-        command_flag: command_flag.to_string(),
+        command_flag: String::new(),
         command_description: desc.to_string(),
         command_flags: vec![],
+        raw_args: String::new(),
     };
     let commands = ContainerForEngine {
         version: 3,
@@ -416,9 +387,7 @@ async fn register_commands(
         payload: Some(EnginePayload::Commands(Commands {
             commands: vec![
                 cmd(BLOCK_COMMAND, "block a user (moderator only)"),
-                cmd(BAN_COMMAND, "block a user, alias of !block (moderator only)"),
                 cmd(UNBLOCK_COMMAND, "unblock a user (moderator only)"),
-                cmd(UNBAN_COMMAND, "unblock a user, alias of !unblock (moderator only)"),
                 cmd(APPEAL_COMMAND, "file an appeal, or approve/deny one (moderator only)"),
                 cmd(APPEALS_COMMAND, "list pending appeals (moderator only)"),
             ],
@@ -427,13 +396,8 @@ async fn register_commands(
     };
     send_container(write, commands).await;
     info!(
-        "registered !{} / !{} / !{} / !{} / !{} / !{} commands",
-        BLOCK_COMMAND,
-        BAN_COMMAND,
-        UNBLOCK_COMMAND,
-        UNBAN_COMMAND,
-        APPEAL_COMMAND,
-        APPEALS_COMMAND
+        "registered !{} / !{} / !{} / !{} commands",
+        BLOCK_COMMAND, UNBLOCK_COMMAND, APPEAL_COMMAND, APPEALS_COMMAND
     );
 }
 
@@ -520,7 +484,7 @@ fn handle_appeal_resolution(appeals: &Appeals, res: &DatabaseQueryResult) -> Res
     appeals.resolve_by_audit(uuid7, &status, "tui")
 }
 
-/// A DatabaseQuery container carrying a JSON payload in `sql` (the reprimand
+/// A DatabaseQuery container carrying a JSON payload in `sql` (the demerit
 /// convention: the engine's user-DB handlers parse `sql` as their arguments).
 fn db_container(id: &EngineIdentity, query_id: &str, payload: &serde_json::Value) -> ContainerForEngine {
     ContainerForEngine {
@@ -541,6 +505,7 @@ fn db_container(id: &EngineIdentity, query_id: &str, payload: &serde_json::Value
 /// Handle one of this module's commands, returning the engine messages to send.
 /// Pure w.r.t. the engine socket (all outward effects are in the return value),
 /// so the whole flow is drivable in a test.
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     id: &EngineIdentity,
     chat: &ChatMessage,
@@ -549,13 +514,12 @@ fn handle_command(
     settings: &Settings,
     name: &str,
     args: &str,
+    flag: &str,
 ) -> Vec<ContainerForEngine> {
     match name {
-        BLOCK_COMMAND | BAN_COMMAND => handle_block(id, chat, settings, BLOCK_COMMAND, args),
-        UNBLOCK_COMMAND | UNBAN_COMMAND => {
-            handle_block(id, chat, settings, UNBLOCK_COMMAND, args)
-        }
-        APPEAL_COMMAND => handle_appeal(id, chat, message_uuid7, appeals, settings, args),
+        BLOCK_COMMAND => handle_block(id, chat, settings, BLOCK_COMMAND, args, flag),
+        UNBLOCK_COMMAND => handle_block(id, chat, settings, UNBLOCK_COMMAND, args, flag),
+        APPEAL_COMMAND => handle_appeal(id, chat, message_uuid7, appeals, settings, args, flag),
         APPEALS_COMMAND => handle_appeals(id, chat, appeals, settings),
         _ => Vec::new(),
     }
@@ -571,15 +535,16 @@ fn handle_block(
     settings: &Settings,
     name: &str,
     args: &str,
+    flag: &str,
 ) -> Vec<ContainerForEngine> {
     if !has_authority(chat.user_data.as_ref(), &settings.block_authority) {
         return vec![reply_container(id, chat, "You are not a moderator.")];
     }
     let is_block = name == BLOCK_COMMAND;
     let usage = if is_block {
-        format!("Usage: `{}{} <user> [reason]`.", settings.command_flag, BLOCK_COMMAND)
+        format!("Usage: `{}{} <user> [reason]`.", flag, BLOCK_COMMAND)
     } else {
-        format!("Usage: `{}{} <user>`.", settings.command_flag, UNBLOCK_COMMAND)
+        format!("Usage: `{}{} <user>`.", flag, UNBLOCK_COMMAND)
     };
     let (target, rest) = split_once_ws(args);
     if target.is_empty() {
@@ -628,16 +593,17 @@ fn handle_appeal(
     appeals: &Appeals,
     settings: &Settings,
     args: &str,
+    flag: &str,
 ) -> Vec<ContainerForEngine> {
     let (head, rest) = split_once_ws(args);
     if head.eq_ignore_ascii_case("approve") || head.eq_ignore_ascii_case("deny") {
-        return resolve_appeal(id, chat, appeals, settings, head, rest);
+        return resolve_appeal(id, chat, appeals, settings, head, rest, flag);
     }
     if args.trim().is_empty() {
         return vec![reply_container(
             id,
             chat,
-            format!("Usage: `{}{} <text>`.", settings.command_flag, APPEAL_COMMAND),
+            format!("Usage: `{}{} <text>`.", flag, APPEAL_COMMAND),
         )];
     }
     // Only a user who is actually banned (an active, not-yet-unbanned ban) may
@@ -695,6 +661,7 @@ fn resolve_appeal(
     settings: &Settings,
     action: &str,
     rest: &str,
+    flag: &str,
 ) -> Vec<ContainerForEngine> {
     if !has_authority(chat.user_data.as_ref(), &settings.approve_authority) {
         return vec![reply_container(id, chat, "Only moderators can resolve appeals.")];
@@ -703,7 +670,7 @@ fn resolve_appeal(
         return vec![reply_container(
             id,
             chat,
-            format!("Usage: `{}{} {action} <id>`.", settings.command_flag, APPEAL_COMMAND),
+            format!("Usage: `{}{} {action} <id>`.", flag, APPEAL_COMMAND),
         )];
     };
     let Some(appeal) = appeals.find(appeal_id) else {
@@ -806,7 +773,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // failed query can be reported back to the channel (never silent).
         let mut pending: HashMap<String, VecDeque<PendingBlock>> = HashMap::new();
         loop {
-            register_commands(&write_for_task, &identity_for_task, &settings.command_flag).await;
+            register_commands(&write_for_task, &identity_for_task).await;
             loop {
                 let Some(msg) = read.next().await else { break };
                 let data = match msg {
@@ -893,11 +860,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(chat) = &raw_message {
                             if let Some(cmd) = &chat.command {
                                 if COMMANDS.contains(&cmd.command_name.as_str()) {
-                                    let args = strip_command(
-                                        &chat.raw_message,
-                                        &cmd.command_flag,
-                                        &cmd.command_name,
-                                    );
                                     let out = handle_command(
                                         &id,
                                         chat,
@@ -905,7 +867,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &appeals,
                                         &settings,
                                         &cmd.command_name,
-                                        &args,
+                                        &cmd.raw_args,
+                                        &cmd.command_flag,
                                     );
                                     // Track any block/unblock query we just
                                     // emitted so a failed result can be
@@ -1037,6 +1000,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    const ROUTING_FLAG: &str = "!";
+
     fn test_identity() -> EngineIdentity {
         EngineIdentity {
             auth: "t".into(),
@@ -1047,7 +1012,6 @@ mod tests {
 
     fn settings(dir: &str) -> Settings {
         Settings {
-            command_flag: "!".into(),
             data_dir: dir.into(),
             block_authority: "mod".into(),
             approve_authority: "mod".into(),
@@ -1117,14 +1081,6 @@ mod tests {
     }
 
     // ── pure helpers ────────────────────────────────────────────────────────
-
-    #[test]
-    fn strips_flag_and_command_keeps_args() {
-        assert_eq!(strip_command("!block @user rude", "!", "block"), "@user rude");
-        assert_eq!(strip_command("!appeal approve abc", "!", "appeal"), "approve abc");
-        assert_eq!(strip_command("!appeals", "!", "appeals"), "");
-        assert_eq!(strip_command("!block", "!", "block"), "");
-    }
 
     #[test]
     fn split_once_ws_handles_empty_tails() {
@@ -1266,7 +1222,7 @@ mod tests {
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!block @bob rude", member()), "pipe-1", &store, &s, BLOCK_COMMAND, "@bob rude");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!block @bob rude", member()), "pipe-1", &store, &s, BLOCK_COMMAND, "@bob rude", ROUTING_FLAG);
         let sent = sends(&out);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].msg.to_lowercase().contains("moderator"));
@@ -1279,7 +1235,7 @@ mod tests {
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!block @bob rude", moderator()), "pipe-1", &store, &s, BLOCK_COMMAND, "@bob rude");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!block @bob rude", moderator()), "pipe-1", &store, &s, BLOCK_COMMAND, "@bob rude", ROUTING_FLAG);
         let q = db_queries(&out);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].query_id, "userdb_block");
@@ -1302,7 +1258,7 @@ mod tests {
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!unblock bob", admin()), "pipe-1", &store, &s, UNBLOCK_COMMAND, "bob");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!unblock bob", admin()), "pipe-1", &store, &s, UNBLOCK_COMMAND, "bob", ROUTING_FLAG);
         let q = db_queries(&out);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].query_id, "userdb_unblock");
@@ -1314,39 +1270,27 @@ mod tests {
     }
 
     #[test]
-    fn ban_is_alias_of_block() {
-        let id = test_identity();
-        let dir = temp_dir();
-        let store = Appeals::new(dir.to_string_lossy().to_string());
-        let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!ban @bob rude", moderator()), "pipe-1", &store, &s, BAN_COMMAND, "@bob rude");
-        let q = db_queries(&out);
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].query_id, "userdb_block");
-        let payload: serde_json::Value = serde_json::from_str(&q[0].sql).unwrap();
-        assert_eq!(payload["handle"], "bob");
-        assert_eq!(payload["reason"], "rude");
-        assert_eq!(sends(&out)[0].msg, "blocked @bob: rude");
-        // Same mod gating: a member is refused and no query is emitted.
-        let denied = handle_command(&id, &chat("u2", "c", "m2", "!ban bob", member()), "pipe-1", &store, &s, BAN_COMMAND, "bob");
-        assert!(db_queries(&denied).is_empty());
-        assert!(sends(&denied)[0].msg.to_lowercase().contains("moderator"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    fn ban_and_unban_are_not_owned_by_block_module() {
+        assert!(!COMMANDS.contains(&"ban"));
+        assert!(!COMMANDS.contains(&"unban"));
 
-    #[test]
-    fn unban_is_alias_of_unblock() {
         let id = test_identity();
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!unban bob", admin()), "pipe-1", &store, &s, UNBAN_COMMAND, "bob");
-        let q = db_queries(&out);
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].query_id, "userdb_unblock");
-        let payload: serde_json::Value = serde_json::from_str(&q[0].sql).unwrap();
-        assert_eq!(payload["handle"], "bob");
-        assert_eq!(sends(&out)[0].msg, "unblocked @bob");
+        for name in ["ban", "unban"] {
+            let out = handle_command(
+                &id,
+                &chat("u1", "c", "m1", "!ban @bob rude", moderator()),
+                "pipe-1",
+                &store,
+                &s,
+                name,
+                "@bob rude",
+                ROUTING_FLAG,
+            );
+            assert!(out.is_empty(), "{name} must not be handled by the block module");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1356,9 +1300,40 @@ mod tests {
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!block", moderator()), "pipe-1", &store, &s, BLOCK_COMMAND, "");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!block", moderator()), "pipe-1", &store, &s, BLOCK_COMMAND, "", ROUTING_FLAG);
         assert!(sends(&out)[0].msg.contains("Usage"));
         assert!(db_queries(&out).is_empty());
+    }
+
+    #[test]
+    fn usage_uses_routing_flag() {
+        let id = test_identity();
+        let dir = temp_dir();
+        let store = Appeals::new(dir.to_string_lossy().to_string());
+        let s = settings(dir.to_string_lossy().as_ref());
+        let out = handle_command(
+            &id,
+            &chat("u1", "c", "m1", "?block", moderator()),
+            "pipe-1",
+            &store,
+            &s,
+            BLOCK_COMMAND,
+            "",
+            "?",
+        );
+        assert!(sends(&out)[0].msg.contains("`?block"), "{:?}", sends(&out)[0].msg);
+        let out = handle_command(
+            &id,
+            &chat("u1", "c", "m2", "?appeal", banned()),
+            "pipe-1",
+            &store,
+            &s,
+            APPEAL_COMMAND,
+            "",
+            "?",
+        );
+        assert!(sends(&out)[0].msg.contains("`?appeal"), "{:?}", sends(&out)[0].msg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1375,6 +1350,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "please unblock me",
+            ROUTING_FLAG,
         );
         let sent = sends(&out);
         assert_eq!(sent.len(), 1);
@@ -1416,6 +1392,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "let me in",
+            ROUTING_FLAG,
         );
         let sent = sends(&no_ban);
         assert_eq!(sent.len(), 1);
@@ -1434,6 +1411,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "let me in",
+            ROUTING_FLAG,
         );
         assert!(sends(&lifted)[0].msg.contains("no bans"));
         assert!(store.pending().is_empty());
@@ -1464,11 +1442,11 @@ mod tests {
         store.append(sample_appeal("cccc3333-0000-0000-0000-000000000000")).unwrap();
 
         // A member sees nothing useful.
-        let denied = handle_command(&id, &chat("u9", "c", "m1", "!appeals", member()), "pipe-1", &store, &s, APPEALS_COMMAND, "");
+        let denied = handle_command(&id, &chat("u9", "c", "m1", "!appeals", member()), "pipe-1", &store, &s, APPEALS_COMMAND, "", ROUTING_FLAG);
         assert!(sends(&denied)[0].msg.to_lowercase().contains("moderator"));
 
         // A mod sees the pending appeal as `id · @handle · reason`.
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!appeals", moderator()), "pipe-1", &store, &s, APPEALS_COMMAND, "");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!appeals", moderator()), "pipe-1", &store, &s, APPEALS_COMMAND, "", ROUTING_FLAG);
         let msg = &sends(&out)[0].msg;
         assert!(msg.contains("cccc3333-0000-0000-0000-000000000000"));
         assert!(msg.contains("@bob"));
@@ -1493,6 +1471,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "approve dddd",
+            ROUTING_FLAG,
         );
         let q = db_queries(&out);
         assert_eq!(q.len(), 1);
@@ -1523,6 +1502,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "deny eeee",
+            ROUTING_FLAG,
         );
         assert!(db_queries(&out).is_empty(), "deny must not emit an unblock");
         assert_eq!(store.find("eeee").unwrap().status, "denied");
@@ -1549,6 +1529,7 @@ mod tests {
             &s,
             APPEAL_COMMAND,
             "approve ffff",
+            ROUTING_FLAG,
         );
         assert!(db_queries(&out).is_empty());
         assert!(sends(&out)[0].msg.to_lowercase().contains("moderator"));
@@ -1564,7 +1545,7 @@ mod tests {
         let dir = temp_dir();
         let store = Appeals::new(dir.to_string_lossy().to_string());
         let s = settings(dir.to_string_lossy().as_ref());
-        let out = handle_command(&id, &chat("u1", "c", "m1", "!nope", moderator()), "pipe-1", &store, &s, "nope", "");
+        let out = handle_command(&id, &chat("u1", "c", "m1", "!nope", moderator()), "pipe-1", &store, &s, "nope", "", ROUTING_FLAG);
         assert!(out.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
